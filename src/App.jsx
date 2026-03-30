@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Upload, Users, Receipt, Split, Plus, Trash2, Tag, ChevronRight, FileText, Settings, Loader2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Upload, Users, Receipt, Split, Plus, Trash2, Tag, ChevronRight, FileText, Settings, Loader2, History, ArrowLeft } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import mammoth from 'mammoth';
 import { GoogleGenerativeAI } from '@google/generative-ai';
@@ -16,24 +16,63 @@ const TAX_CATEGORIES = {
 };
 
 export default function App() {
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(0); // 0 = Dashboard
   const [rawText, setRawText] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
+  
+  // Bill State
+  const [activeBillId, setActiveBillId] = useState(null);
+  const [storeName, setStoreName] = useState('');
+  const [transactionDate, setTransactionDate] = useState('');
   const [items, setItems] = useState([]);
   const [friends, setFriends] = useState(['Me']);
   const [newFriend, setNewFriend] = useState('');
-  
-  // New State for receipt discount logic
   const [discountAmount, setDiscountAmount] = useState(0);
+
+  // History State
+  const [history, setHistory] = useState(() => {
+    const saved = localStorage.getItem('wisesplitter_history');
+    return saved ? JSON.parse(saved) : [];
+  });
 
   const handleApiChange = (e) => {
     setApiKey(e.target.value);
     localStorage.setItem('gemini_api_key', e.target.value);
   };
 
-  // AI-powered parser to extract prices regardless of the unstructured string layout
+  const startNewBill = () => {
+    setActiveBillId(null);
+    setStoreName('');
+    setTransactionDate('');
+    setItems([]);
+    setRawText('');
+    setFriends(['Me']);
+    setDiscountAmount(0);
+    setStep(1);
+  };
+
+  const loadBill = (bill) => {
+    setActiveBillId(bill.id);
+    setStoreName(bill.storeName);
+    setTransactionDate(bill.date);
+    setItems(bill.items);
+    setFriends(bill.persons);
+    setDiscountAmount(bill.discountAmount || 0);
+    setRawText(bill.rawText || '');
+    setStep(3);
+  };
+
+  const deleteBill = (id) => {
+    if (window.confirm('Are you certain you want to delete this bill from history?')) {
+      const updated = history.filter(b => b.id !== id);
+      setHistory(updated);
+      localStorage.setItem('wisesplitter_history', JSON.stringify(updated));
+    }
+  };
+
+  // AI-powered parser 
   const parseRawText = async () => {
     if (!apiKey) {
       alert("Please enter a Google Gemini API Key in the settings panel above to use the intelligent parser.");
@@ -50,18 +89,23 @@ export default function App() {
         generationConfig: { responseMimeType: "application/json" }
       });
       
-      const prompt = `You are a receipt parsing assistant. Extract every single purchased line item from the following unstructured receipt text. 
-      CRITICAL RULE: Completely ignore and omit any items that are marked as "unavailable", "returned", "refunded", or have negative prices. Ignore any subtotals, tax calculation lines, tips, or headers. 
-      Return ONLY a valid JSON array of objects. Do not wrap it in markdown blocks. No extra text.
-      Each object must have exactly four keys: 
-      1. "name" (a clean string without garbage characters)
-      2. "price" (unit price, positive number)
-      3. "quantity" (exact multiplier/quantity mentioned, e.g. "2x" = 2. Default to 1)
-      4. "taxCategory" (integer strictly choosing from: 0, 5, or 13). 
+      const prompt = `You are a receipt parsing assistant. Extract metadata and purchased line items from the unstructured receipt text. 
+      Ignore any subtotals, tax calculation lines, tips, or headers. 
+      Return ONLY a valid JSON object. Do not wrap it in markdown blocks. No extra text.
+      The JSON object MUST have exactly these 3 keys:
+      1. "storeName": (string) Name of the store/restaurant. If unknown, use "Unknown Store".
+      2. "date": (string) Transaction date in "MMM D, YYYY" format (e.g. "Mar 16, 2026"). If unknown, use today's date.
+      3. "items": (array of objects) where each object has:
+         - "name" (a clean string)
+         - "price" (unit price, positive number)
+         - "quantity" (exact multiplier/quantity mentioned, e.g. "2x" = 2. Default to 1)
+         - "taxCategory" (integer strictly choosing from: 0, 5, or 13). 
+         - "isAvailable" (boolean) Set to false ONLY IF the item or receipt text indicates it is "unavailable", "out of stock", "returned", "refunded", "cancelled", or has a negative price. Otherwise true.
+         
       To accurately select "taxCategory" based on Ontario tax law:
       - Use 0 for basic groceries (raw vegetables, meats, dairy, ingredients).
-      - Use 5 for prepared food or beverages (fast food, coffee, bakery treats) where the total unit price is exactly $4.00 or less.
-      - Use 13 for everything else (prepared meals/food over $4.00, alcohol, snacks, electronics, non-food goods).
+      - Use 5 for prepared food or beverages (fast food, coffee, bakery treats) where total unit price is <= $4.00.
+      - Use 13 for everything else (meals over $4.00, alcohol, snacks, electronics, non-food).
       
       Receipt Text:
       ${rawText}`;
@@ -69,23 +113,31 @@ export default function App() {
       const result = await model.generateContent(prompt);
       let text = result.response.text().trim();
       
-      // Safety checks in case AI returns markdown wrapper despite JSON mime type config
       if (text.startsWith('```json')) {
          text = text.replace(/```json/g, '').replace(/```/g, '').trim();
       } else if (text.startsWith('```')) {
          text = text.replace(/```/g, '').trim();
       }
       
-      const parsedArray = JSON.parse(text);
+      const parsedData = JSON.parse(text);
       
-      const formattedItems = parsedArray.map((item, index) => ({
-        id: crypto.randomUUID(),
-        name: item.name || `Item ${index + 1}`,
-        price: Number(item.price) || 0,
-        quantity: Math.max(1, Number(item.quantity) || 1), // Default quantity to 1
-        taxCategory: [0, 5, 13].includes(item.taxCategory) ? item.taxCategory : 13, // Dynamically selected by AI
-        assignedTo: []
-      }));
+      setStoreName(parsedData.storeName || 'Unknown Store');
+      setTransactionDate(parsedData.date || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }));
+
+      const formattedItems = (parsedData.items || [])
+        .filter(item => {
+          const lowerName = (item.name || '').toLowerCase();
+          const hasNegativeKeywords = lowerName.includes('unavailable') || lowerName.includes('returned') || lowerName.includes('refund');
+          return item.isAvailable !== false && Number(item.price) > 0 && !hasNegativeKeywords;
+        })
+        .map((item, index) => ({
+          id: crypto.randomUUID(),
+          name: item.name || `Item ${index + 1}`,
+          price: Number(item.price) || 0,
+          quantity: Math.max(1, Number(item.quantity) || 1),
+          taxCategory: [0, 5, 13].includes(item.taxCategory) ? item.taxCategory : 13,
+          assignedTo: []
+        }));
       
       setItems(formattedItems);
       setStep(2);
@@ -201,7 +253,6 @@ export default function App() {
        total: 0 
     });
     
-    // Step 1: Compute true discount ratio
     const original_subtotal = items.reduce((sum, item) => {
       if (item.assignedTo.length === 0) return sum;
       return sum + (item.price * item.quantity);
@@ -212,7 +263,6 @@ export default function App() {
     
     let totalReceiptTaxes = 0;
 
-    // Step 2 & 3: Process items and apply tax per retail rules
     items.forEach(item => {
       const assignedCount = item.assignedTo.length;
       if (assignedCount === 0) return; 
@@ -220,14 +270,12 @@ export default function App() {
       const itemTotal_original = item.price * item.quantity;
       const discounted_item_total = itemTotal_original * discount_ratio;
       
-      // Strictly round the item tax to 2 decimals mathematically BEFORE splitting
       const item_tax = Math.round((discounted_item_total * (item.taxCategory / 100)) * 100) / 100;
       
       const splitPrice = discounted_item_total / assignedCount;
       const splitTax = item_tax / assignedCount;
       
       item.assignedTo.forEach(friend => {
-        // Classify the accurate split shares
         if (assignedCount === friends.length) {
            subtotals[friend].commonShare += splitPrice;
         } else if (assignedCount === 1) {
@@ -235,14 +283,12 @@ export default function App() {
         } else {
            subtotals[friend].groupShare += splitPrice;
         }
-        
         subtotals[friend].totalTax += splitTax;
       });
       
       totalReceiptTaxes += item_tax;
     });
     
-    // Step 4: Finalize user's complete breakdown
     friends.forEach(friend => {
       subtotals[friend].total = 
          subtotals[friend].commonShare + 
@@ -254,27 +300,77 @@ export default function App() {
     return { subtotals, final_subtotal, totalReceiptTaxes };
   };
 
-  const { subtotals, final_subtotal, totalReceiptTaxes } = calculateTotals();
-  const overallTotal = final_subtotal + totalReceiptTaxes;
+  const handleSaveAndExit = () => {
+    const { final_subtotal, totalReceiptTaxes } = calculateTotals();
+    const finalTotal = final_subtotal + totalReceiptTaxes;
+    
+    const newBill = {
+      id: activeBillId || crypto.randomUUID(),
+      storeName: storeName || 'Unknown Store',
+      date: transactionDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+      persons: friends,
+      totalAmount: finalTotal,
+      createdAt: activeBillId ? history.find(b => b.id === activeBillId)?.createdAt || new Date().toISOString() : new Date().toISOString(),
+      items,
+      discountAmount,
+      rawText
+    };
+    
+    let updatedHistory = [];
+    if (activeBillId) {
+      updatedHistory = history.map(b => b.id === activeBillId ? newBill : b);
+    } else {
+      updatedHistory = [newBill, ...history];
+    }
+    
+    setHistory(updatedHistory);
+    localStorage.setItem('wisesplitter_history', JSON.stringify(updatedHistory));
+    setStep(0);
+  };
+
+  const totalsData = calculateTotals();
+  const overallTotal = totalsData.final_subtotal + totalsData.totalReceiptTaxes;
 
   return (
     <div className="app-container">
-      <header>
-        <h1>WiseSplitter</h1>
-        <p className="subtitle">Intelligent AI & Ontario receipt splitting</p>
+      <header style={{ marginBottom: step === 0 ? '1rem' : '2rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '1rem', position: 'relative' }}>
+          {step > 0 && step < 3 && (
+            <button className="secondary" style={{ position: 'absolute', left: 0, padding: '0.5rem' }} onClick={() => setStep(step - 1)}>
+              <ArrowLeft size={20} />
+            </button>
+          )}
+          <div>
+            <h1>WiseSplitter</h1>
+            <p className="subtitle">Intelligent AI & Ontario receipt splitting</p>
+          </div>
+        </div>
       </header>
       
-      {/* STEP 1: INPUT */}
-      {step === 1 && (
-        <div className="animate-fade" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+      {/* STEP 0: DASHBOARD */}
+      {step === 0 && (
+        <div className="animate-fade" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
           
+          <div className="glass-panel" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
+            <h2 style={{ marginBottom: '1rem' }}>Split Bills Intelligently</h2>
+            <p style={{ color: "var(--text-secondary)", marginBottom: "2rem", maxWidth: "450px", margin: "0 auto 2rem auto", lineHeight: "1.5" }}>
+              Upload your messy receipts or copy-paste text, and our AI will mathematically structure identical Canadian Point-of-Sale splits to evenly distribute tax across your friends.
+            </p>
+            <button 
+              onClick={startNewBill}
+              style={{ padding: '1rem 2.5rem', fontSize: '1.1rem', borderRadius: '30px', boxShadow: '0 4px 15px rgba(83, 155, 245, 0.4)' }}
+            >
+              <Plus size={20} style={{ marginRight: '0.5rem' }}/> Start New Split
+            </button>
+          </div>
+
           <div className="glass-panel">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem' }}>
                <Settings size={20} color="#a371f7" /> 
-               AI Configuration
+               Local Configuration
             </h3>
             <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem", marginBottom: "0.75rem" }}>
-              Enter your free Google Gemini API Key. Since we parse all file formats, the AI is required to reliably identify messy receipt line items locally!
+              Because data never leaves your browser, you must supply a free Google Gemini API Key to run the local AI intelligence.
             </p>
             <input 
                type="password" 
@@ -284,6 +380,59 @@ export default function App() {
             />
           </div>
 
+          {history.length > 0 && (
+            <div className="glass-panel">
+              <h2 style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <History size={24} color="#2ea043" /> 
+                Bill History
+              </h2>
+              <div style={{ overflowX: 'auto' }}>
+                <table className="summary-table">
+                  <thead>
+                    <tr>
+                      <th style={{ textAlign: 'left' }}>Receipt Details</th>
+                      <th style={{ textAlign: 'left' }}>Persons</th>
+                      <th>Total Amount</th>
+                      <th>Created</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map(bill => (
+                      <tr key={bill.id}>
+                        <td className="name-cell" style={{ display: 'flex', flexDirection: 'column' }}>
+                           <span>{bill.storeName}</span>
+                           <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontWeight: 'normal' }}>{bill.date}</span>
+                        </td>
+                        <td style={{ textAlign: 'left', color: '#8b949e', fontSize: '0.9rem' }}>
+                          {bill.persons.length > 3 
+                            ? `${bill.persons.slice(0,3).join(', ')} +${bill.persons.length - 3}` 
+                            : bill.persons.join(', ')}
+                        </td>
+                        <td className="total-cell" style={{ fontSize: '1.1rem' }}>${bill.totalAmount.toFixed(2)}</td>
+                        <td style={{ color: '#8b949e', fontSize: '0.85rem' }}>{new Date(bill.createdAt).toLocaleDateString()}</td>
+                        <td>
+                           <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
+                              <button className="secondary" style={{ padding: '0.4rem 1rem', fontSize: '0.85rem' }} onClick={() => loadBill(bill)}>View</button>
+                              <button className="secondary" style={{ padding: '0.4rem 0.6rem', fontSize: '0.85rem', color: '#ff6b68', borderColor: 'rgba(218,54,51,0.2)' }} onClick={() => deleteBill(bill.id)}>
+                                 <Trash2 size={16} />
+                              </button>
+                           </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 1: INPUT */}
+      {step === 1 && (
+        <div className="animate-fade" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+          
           <div className="glass-panel">
             <h2 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Upload size={24} color="#539bf5" /> 
@@ -303,7 +452,7 @@ export default function App() {
                     accept=".pdf,.docx,.txt" 
                     style={{ display: 'none' }} 
                     onChange={handleFileUpload}
-                     disabled={isLoading}
+                    disabled={isLoading}
                   />
                </label>
             </div>
@@ -313,9 +462,10 @@ export default function App() {
               value={rawText}
               onChange={(e) => setRawText(e.target.value)}
             />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '1rem' }}>
+              <button className="secondary" onClick={() => setStep(0)}>Cancel Analysis</button>
               <button onClick={parseRawText} disabled={rawText.trim().length === 0 || isLoading}>
-                {isLoading ? <><Loader2 className="lucide-spin" size={18}/> Extracting Items</> : <>Identify With AI <ChevronRight size={18} /></>}
+                {isLoading ? <><Loader2 className="lucide-spin" size={18}/> Initializing Engine</> : <>Identify Structure <ChevronRight size={18} /></>}
               </button>
             </div>
           </div>
@@ -325,16 +475,21 @@ export default function App() {
       {/* STEP 2: REVIEW & ASSIGN */}
       {step === 2 && (
         <div className="animate-fade" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-          {/* Friends List */}
           <div className="glass-panel">
-            <h2 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Users size={24} color="#a371f7" /> 
-              Who was there?
-            </h2>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+               <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', margin: 0 }}>
+                 <Users size={24} color="#a371f7" /> 
+                 Who was there?
+               </h2>
+               <div style={{ textAlign: 'right', opacity: 0.8 }}>
+                  <small style={{display: 'block', color: 'var(--text-secondary)'}}>Identified From Context:</small>
+                  <strong>{storeName}</strong> ({transactionDate})
+               </div>
+            </div>
             <form onSubmit={handleAddFriend} className="add-friend-form">
               <input 
                 type="text" 
-                placeholder="Friend's Name" 
+                placeholder="New Participant" 
                 value={newFriend} 
                 onChange={(e) => setNewFriend(e.target.value)} 
               />
@@ -350,11 +505,10 @@ export default function App() {
             </div>
           </div>
 
-          {/* Items & Assignment */}
           <div className="glass-panel">
             <h2 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Receipt size={24} color="#2ea043" /> 
-              Review & Assign
+              Distribute Items
             </h2>
             <div className="items-list">
               {items.length === 0 && <p>No items found. Go back and try again.</p>}
@@ -363,7 +517,6 @@ export default function App() {
                 <div key={item.id} className="item-row">
                   <div style={{ fontWeight: '600', alignSelf: 'center' }}>{item.name || 'Unknown Item'}</div>
                   
-                  {/* Quantity and Price */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
                     <input 
                       type="number" 
@@ -380,7 +533,6 @@ export default function App() {
                     ${(item.price * item.quantity).toFixed(2)}
                   </div>
                   
-                  {/* Tax Category */}
                   <div>
                     <select 
                       className="tax-select"
@@ -393,7 +545,6 @@ export default function App() {
                     </select>
                   </div>
                   
-                  {/* Assignments */}
                   <div className="friends-tags">
                     {friends.length > 0 && (
                       <span 
@@ -423,10 +574,9 @@ export default function App() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '1rem' }}>
-            <button className="secondary" onClick={() => setStep(1)}>Back</button>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
             <button onClick={() => setStep(3)}>
-              Calculate Split <Split size={18}/>
+              Calculate Split Data <Split size={18}/>
             </button>
           </div>
         </div>
@@ -438,7 +588,7 @@ export default function App() {
           <div className="glass-panel">
             <h2 style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Split size={24} color="#539bf5" /> 
-              Final Breakdown
+              {storeName} Breakdown
             </h2>
 
             <div style={{ marginBottom: '2.5rem', display: 'flex', gap: '1rem', alignItems: 'center' }}>
@@ -468,7 +618,7 @@ export default function App() {
                 </thead>
                 <tbody>
                   {friends.map(friend => {
-                    const data = subtotals[friend];
+                    const data = totalsData.subtotals[friend];
                     if (data.total === 0 && data.commonShare === 0 && data.groupShare === 0 && data.personalShare === 0) return null;
                     
                     return (
@@ -497,8 +647,9 @@ export default function App() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '1rem' }}>
             <button className="secondary" onClick={() => setStep(2)}>Back to Items</button>
+            <button onClick={handleSaveAndExit} style={{ background: '#2ea043' }}>Save Bill to History</button>
           </div>
         </div>
       )}
